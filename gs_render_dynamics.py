@@ -36,6 +36,7 @@ from gs_render import (
     remove_gaussians_with_low_opacity,
     remove_gaussians_with_point_mesh_distance,
 )
+from gaussian_splatting.utils.loss_utils import l1_loss
 from gaussian_splatting.dynamic_utils import (
     interpolate_motions,
     create_relation_matrix,
@@ -104,6 +105,123 @@ def render_set(
             )
 
 
+def axis_angle_to_matrix(axis_angle: torch.Tensor) -> torch.Tensor:
+    angle = torch.linalg.norm(axis_angle)
+    if angle < 1e-8:
+        return torch.eye(3, device=axis_angle.device, dtype=axis_angle.dtype)
+    axis = axis_angle / angle
+    x, y, z = axis
+    cos = torch.cos(angle)
+    sin = torch.sin(angle)
+    one_minus = 1 - cos
+    row0 = torch.stack(
+        [cos + x * x * one_minus, x * y * one_minus - z * sin, x * z * one_minus + y * sin]
+    )
+    row1 = torch.stack(
+        [y * x * one_minus + z * sin, cos + y * y * one_minus, y * z * one_minus - x * sin]
+    )
+    row2 = torch.stack(
+        [z * x * one_minus - y * sin, z * y * one_minus + x * sin, cos + z * z * one_minus]
+    )
+    return torch.stack([row0, row1, row2], dim=0)
+
+
+def quaternion_multiply(q1: torch.Tensor, q2: torch.Tensor) -> torch.Tensor:
+    w1, x1, y1, z1 = q1.unbind(-1)
+    w2, x2, y2, z2 = q2.unbind(-1)
+    return torch.stack(
+        [
+            w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+            w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+            w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+            w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+        ],
+        dim=-1,
+    )
+
+
+def apply_rigid_transform(points: torch.Tensor, rot: torch.Tensor, trans: torch.Tensor) -> torch.Tensor:
+    return (points @ rot.T) + trans
+
+
+def optimize_ctrl_pts_transform(
+    gaussians,
+    viewpoint_cam,
+    pipeline,
+    background,
+    train_test_exp,
+    separate_sh,
+    disable_sh=False,
+    steps: int = 50,
+    lr: float = 1e-2,
+):
+    if steps <= 0:
+        rot = torch.eye(3, device="cuda")
+        trans = torch.zeros(3, device="cuda")
+        return rot, trans
+
+    rot_vec = torch.nn.Parameter(torch.zeros(3, device="cuda"))
+    trans = torch.nn.Parameter(torch.zeros(3, device="cuda"))
+    optimizer = torch.optim.Adam([rot_vec, trans], lr=lr)
+
+    gt_image = viewpoint_cam.original_image.cuda()
+    if viewpoint_cam.alpha_mask is not None:
+        alpha_mask = viewpoint_cam.alpha_mask.cuda()
+        gt_image = gt_image * alpha_mask
+
+    base_xyz = gaussians.get_xyz.detach()
+    base_rot = gaussians.get_rotation.detach()
+
+    for step in range(steps):
+        optimizer.zero_grad()
+        rot_mat = axis_angle_to_matrix(rot_vec)
+        xyz = apply_rigid_transform(base_xyz, rot_mat, trans)
+
+        base_quat = mat2quat(rot_mat[None]).repeat(base_rot.shape[0], 1)
+        rotated_quat = quaternion_multiply(base_quat, base_rot)
+        rotated_quat = torch.nn.functional.normalize(rotated_quat, dim=-1)
+
+        gaussians._xyz = xyz
+        gaussians._rotation = rotated_quat
+
+        if disable_sh:
+            override_color = gaussians.get_features_dc.squeeze()
+            render_pkg = render(
+                viewpoint_cam,
+                gaussians,
+                pipeline,
+                background,
+                override_color=override_color,
+                use_trained_exp=train_test_exp,
+                separate_sh=separate_sh,
+            )
+        else:
+            render_pkg = render(
+                viewpoint_cam,
+                gaussians,
+                pipeline,
+                background,
+                use_trained_exp=train_test_exp,
+                separate_sh=separate_sh,
+            )
+
+        image = render_pkg["render"][:3, ...]
+        if viewpoint_cam.occ_mask is not None:
+            occ_mask = viewpoint_cam.occ_mask.cuda()
+            inv_occ_mask = 1.0 - occ_mask
+            image = image * inv_occ_mask.unsqueeze(0)
+
+        loss = l1_loss(image, gt_image)
+        loss.backward()
+        optimizer.step()
+
+    final_rot = axis_angle_to_matrix(rot_vec.detach())
+    final_trans = trans.detach()
+    gaussians._xyz = base_xyz
+    gaussians._rotation = base_rot
+    return final_rot, final_trans
+
+
 def render_sets(
     dataset: ModelParams,
     iteration: int,
@@ -114,38 +232,57 @@ def render_sets(
     remove_gaussians: bool = False,
     name: str = "dynamic",
     output_dir: str = "./gaussian_output_dynamic",
+    align_steps: int = 50,
+    align_lr: float = 1e-2,
 ):
+    output_path = output_dir
+
+    bg_color = [1, 1, 1] if dataset.white_background else [0, 0, 0]
+    background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
+
+    gaussians = GaussianModel(dataset.sh_degree)
+    scene = Scene(dataset, gaussians, load_iteration=iteration, shuffle=False)
+
+    # remove gaussians that are outside the mask
+    if remove_gaussians:
+        gaussians = remove_gaussians_with_mask(gaussians, scene.getTrainCameras())
+
+    # remove gaussians that are low opacity
+    gaussians = remove_gaussians_with_low_opacity(gaussians)
+
+    # remove gaussians that are far from the mesh
+    # gaussians = remove_gaussians_with_point_mesh_distance(gaussians, scene.mesh_sampled_points, dist_threshold=0.01)
+
+    # rollout
+    exp_name = dataset.source_path.split("/")[-1]
+    ctrl_pts_path = f"./experiments/{exp_name}/inference.pkl"
+    with open(ctrl_pts_path, "rb") as f:
+        ctrl_pts = pickle.load(f)  # (n_frames, n_ctrl_pts, 3) ndarray
+    ctrl_pts = torch.tensor(ctrl_pts, dtype=torch.float32, device="cuda")
+
+    align_view = scene.getTrainCameras()[0]
+    rot_align, trans_align = optimize_ctrl_pts_transform(
+        gaussians,
+        align_view,
+        pipeline,
+        background,
+        dataset.train_test_exp,
+        separate_sh,
+        disable_sh=dataset.disable_sh,
+        steps=align_steps,
+        lr=align_lr,
+    )
     with torch.no_grad():
-        output_path = output_dir
+        ctrl_pts = apply_rigid_transform(ctrl_pts, rot_align, trans_align)
 
-        bg_color = [1, 1, 1] if dataset.white_background else [0, 0, 0]
-        background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
-
-        gaussians = GaussianModel(dataset.sh_degree)
-        scene = Scene(dataset, gaussians, load_iteration=iteration, shuffle=False)
-
-        # remove gaussians that are outside the mask
-        if remove_gaussians:
-            gaussians = remove_gaussians_with_mask(gaussians, scene.getTrainCameras())
-
-        # remove gaussians that are low opacity
-        gaussians = remove_gaussians_with_low_opacity(gaussians)
-
-        # remove gaussians that are far from the mesh
-        # gaussians = remove_gaussians_with_point_mesh_distance(gaussians, scene.mesh_sampled_points, dist_threshold=0.01)
-
-        # rollout
-        exp_name = dataset.source_path.split("/")[-1]
-        ctrl_pts_path = f"./experiments/{exp_name}/inference.pkl"
-        with open(ctrl_pts_path, "rb") as f:
-            ctrl_pts = pickle.load(f)  # (n_frames, n_ctrl_pts, 3) ndarray
-        ctrl_pts = torch.tensor(ctrl_pts, dtype=torch.float32, device="cuda")
-
-        xyz_0 = gaussians.get_xyz
+        xyz_0 = apply_rigid_transform(gaussians.get_xyz, rot_align, trans_align)
         rgb_0 = gaussians.get_features_dc.squeeze(1)
         quat_0 = gaussians.get_rotation
+        base_quat = mat2quat(rot_align[None]).repeat(quat_0.shape[0], 1)
+        quat_0 = torch.nn.functional.normalize(
+            quaternion_multiply(base_quat, quat_0), dim=-1
+        )
         opa_0 = gaussians.get_opacity
-        scale_0 = gaussians.get_scaling
 
         # print(gaussians.get_features_dc.shape)   # (N, 1, 3)
         # print(gaussians.get_features_rest.shape) # (N, 15, 3)
@@ -283,6 +420,8 @@ if __name__ == "__main__":
     parser.add_argument("--remove_gaussians", action="store_true")
     parser.add_argument("--name", default="sceneA", type=str)
     parser.add_argument("--output_dir", default="./gaussian_output_dynamic", type=str)
+    parser.add_argument("--align_steps", default=50, type=int)
+    parser.add_argument("--align_lr", default=1e-2, type=float)
     args = get_combined_args(parser)
     print("Rendering " + args.model_path)
 
@@ -299,6 +438,8 @@ if __name__ == "__main__":
         args.remove_gaussians,
         args.name,
         args.output_dir,
+        args.align_steps,
+        args.align_lr,
     )
 
     with open("./rendering_finished_dynamic.txt", "a") as f:
